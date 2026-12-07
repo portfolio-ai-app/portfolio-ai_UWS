@@ -293,7 +293,32 @@
 
     var url = API_BASE + endpoint + "?" + params.toString();
 
-    return fetch(url)
+    /* Free Twelve Data plans allow ~8 requests a minute. When the limit is hit, wait and retry
+       instead of failing the whole analysis. */
+    function fetchWithRateLimitRetry(attempt) {
+      return fetch(url).then(function (response) {
+        if (response.status === 429) return { rateLimited: true };
+        if (!response.ok) return { response: response };
+        return response.clone().json().then(function (body) {
+          if (body && Number(body.code) === 429) return { rateLimited: true };
+          return { response: response };
+        }, function () { return { response: response }; });
+      }).then(function (result) {
+        if (!result.rateLimited) return result.response;
+        if (attempt >= 4) {
+          throw new Error("Market data limit reached. Please wait a minute and try again.");
+        }
+        var waitSeconds = 15 + attempt * 10;
+        setStatus("Market data limit reached · retrying in " + waitSeconds + "s", "loading");
+        return new Promise(function (resolve) {
+          window.setTimeout(resolve, waitSeconds * 1000);
+        }).then(function () {
+          return fetchWithRateLimitRetry(attempt + 1);
+        });
+      });
+    }
+
+    return fetchWithRateLimitRetry(0)
       .then(function (response) {
         if (!response.ok) {
           throw new Error("Twelve Data returned HTTP " + response.status + ".");
@@ -5272,8 +5297,15 @@ function answerAIQuestion(question) {
 
   var MARKET_NEWS_TERMS = /\b(stock|stocks|share|shares|market|markets|index|indices|s&p|nasdaq|dow|jse|ftse|nikkei|earnings|revenue|profit|investor|investors|investing|fed|federal reserve|central bank|interest rate|rates|inflation|cpi|gdp|economy|economic|bond|bonds|yield|yields|dollar|euro|yen|rand|sterling|forex|currency|bitcoin|ethereum|crypto|solana|xrp|gold|silver|oil|brent|wti|commodit\w*|ipo|etf|fund|trading|traders|nvidia|apple|microsoft|tesla|amazon|alphabet|meta)\b/i;
 
+  var STRONG_MARKET_TERMS = /\b(stocks?|shares|equities|markets?|indices|s&p|nasdaq|dow jones|jse|ftse|nikkei|earnings|revenue|profits?|investors?|investing|federal reserve|fed|central bank|interest rates?|inflation|cpi|gdp|bonds?|yields?|treasur(y|ies)|forex|currency|currencies|exchange rate|bitcoin|ethereum|crypto\w*|brent|wti|crude|ipo|etf|traders?|trading|valuation|dividends?|recession|acquisitions?|mergers?|fund managers?|billion|semiconductors?|chipmakers?|mining company|miners)\b/i;
+  var WEAK_MARKET_TERMS = /\b(dollar|euro|yen|rand|sterling|gold|silver|oil|fund|economy|economic|nvidia|apple|microsoft|tesla|amazon|alphabet|meta|bank|price|prices|tariffs?|chips?|tsmc|ceo|company)\b/gi;
+
   function isMarketRelevant(article) {
-    return MARKET_NEWS_TERMS.test(article.title + " " + article.description);
+    var text = article.title + " " + article.description;
+    if (STRONG_MARKET_TERMS.test(text)) return true;
+    var weak = {};
+    (text.match(WEAK_MARKET_TERMS) || []).forEach(function (w) { weak[w.toLowerCase()] = true; });
+    return Object.keys(weak).length >= 2;
   }
 
   function uniqueByTitle(articles) {
@@ -5807,6 +5839,10 @@ function answerAIQuestion(question) {
         currentTheme
       );
 
+    if (tradingViewTickerTheme === currentTheme) {
+      return;
+    }
+
     renderTradingViewTicker(
       currentTheme
     );
@@ -6031,7 +6067,7 @@ function answerAIQuestion(question) {
     if(bn)bn.textContent=d.best?d.best.signal.label+" · "+Math.round(d.best.signal.confidence)+"% confidence":"Waiting";
     if(ra)ra.textContent=d.risk?d.risk.asset.symbol:"—";
     var p=premiumOutcome();
-    if(ex)ex.textContent=p===null?"—":(p>=0?"+":"")+(p*100).toFixed(1)+"%";
+    if(ex){var pr=p===null?null:Math.round(p*1000)/10;ex.textContent=pr===null?"—":(pr>0?"+":"")+(pr===0?"0.0":pr.toFixed(1))+"%";}
     if(en)en.textContent=premiumForecastHorizon+" median · scaled from the "+(portfolioResults&&portfolioResults.horizonName?portfolioResults.horizonName:"current")+" simulation";
     if(b){
       var verdictWord=String(d.state.verdict||"selective").toLowerCase();
