@@ -2800,6 +2800,18 @@ function answerMoneyQuestion(question) {
     return "With " + plainMoney(capital) + ", your dollar gains will naturally be small unless the asset makes a very large move. At a 10% gain: " + plainMoney(capital) + " makes about " + plainMoney(capital * 0.10) + "; " + plainMoney(next1) + " makes about " + plainMoney(next1 * 0.10) + "; " + plainMoney(next2) + " makes about " + plainMoney(next2 * 0.10) + ". If you want a more noticeable dollar impact, a sensible next capital step is around " + plainMoney(next1) + ". That is not a profit guarantee; it simply makes the same percentage move worth more dollars.";
   }
 
+  /* "Is $500 enough?" asks about that amount, not the amount already entered */
+  if (amountInQuestion !== null && amountInQuestion > 0 && amountInQuestion !== capital && targetPractical > 0 &&
+      /enough|afford|start|begin|with \$?\d/.test(q)) {
+    if (amountInQuestion >= targetComfort) {
+      return plainMoney(amountInQuestion) + " is comfortably enough for this selected portfolio (practical minimum about " + plainMoney(targetPractical) + ").";
+    }
+    if (amountInQuestion >= targetPractical) {
+      return plainMoney(amountInQuestion) + " is enough for this selected portfolio, though positions will be modest. About " + plainMoney(targetComfort) + " gives more breathing room.";
+    }
+    return plainMoney(amountInQuestion) + " is below the practical minimum of about " + plainMoney(targetPractical) + " for these " + selectedCount + " assets. You could start with fewer assets, or add about " + plainMoney(targetPractical - amountInQuestion) + ".";
+  }
+
   if (targetPractical > 0) {
     if (capital >= targetPractical) {
       var room = Math.max(0, targetComfort - capital);
@@ -3281,9 +3293,9 @@ function answerLongTermQuestion(question) {
   }
 
   parts.push(
-    "For " + label + ", the selected assets can be assessed as a portfolio, but I would not treat today's Bullish, Neutral or Bearish signals as an " +
+    "For " + label + ", the selected assets can be assessed as a portfolio, but I would not treat today's Bullish, Neutral or Bearish signals as a prediction for " +
     label +
-    " prediction."
+    "."
   );
 
   if (assetNames.length) {
