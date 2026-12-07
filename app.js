@@ -8,8 +8,39 @@
   }
   window.__PORTFOLIO_AI_BOOTED__ = true;
 
-  var API_KEY = "3c2d42ab66f747fc902da8ae6c4e61f6";
-  var API_BASE = "https://api.twelvedata.com";
+  /* v26 display fixes, kept in app.js so they ship with one file */
+  (function injectV26Fixes() {
+    var css =
+      /* the outgoing view used to stay in the layout while fading, pushing the new view below the fold */
+      ".app-view.view-exit-left,.app-view.view-exit-right{display:none!important}" +
+      ".app-view.view-enter-right,.app-view.view-enter-left{animation-duration:.3s!important}" +
+      "@media (prefers-reduced-motion:reduce){.app-view.view-enter-right,.app-view.view-enter-left{animation:none!important}}";
+    var style = document.createElement("style");
+    style.id = "portfolio-ai-v26-fixes";
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+
+    function relabelCapitalCard() {
+      var value = document.getElementById("capitalRecommended");
+      var box = value ? value.parentNode : null;
+      if (!box) return;
+      var label = box.querySelector("span");
+      var note = box.querySelector("small");
+      if (label) label.textContent = "Practical capital";
+      if (note) note.textContent = "Minimum to hold the mix sensibly, and a comfortable level";
+    }
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", relabelCapitalCard);
+    else relabelCapitalCard();
+  })();
+
+  /*
+    SECURITY: set QUOTE_PROXY_URL to your Cloudflare Worker (see worker/quote-proxy.js) and the
+    Twelve Data key is no longer sent from the browser. Then delete LEGACY_PUBLIC_KEY and rotate it.
+  */
+  var QUOTE_PROXY_URL = "";
+  var LEGACY_PUBLIC_KEY = "3c2d42ab66f747fc902da8ae6c4e61f6";
+  var API_KEY = QUOTE_PROXY_URL ? "" : LEGACY_PUBLIC_KEY;
+  var API_BASE = QUOTE_PROXY_URL ? QUOTE_PROXY_URL.replace(/\/$/, "") : "https://api.twelvedata.com";
   var NEWS_SNAPSHOT_URL = "news.json";
 
   var CATALOG_ENDPOINTS = {
@@ -144,7 +175,7 @@
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: "USD",
-      maximumFractionDigits: value < 10 ? 4 : 2
+      maximumFractionDigits: Math.abs(value) < 10 ? 4 : 2
     }).format(value);
   }
 
@@ -258,7 +289,7 @@
       }
     }
 
-    params.append("apikey", API_KEY);
+    if (API_KEY) params.append("apikey", API_KEY);
 
     var url = API_BASE + endpoint + "?" + params.toString();
 
@@ -3517,10 +3548,22 @@ function answerAIQuestion(question) {
 
 
 
-  function randomBlock(returns, blockSize) {
-    if (returns.length <= blockSize) return returns.slice();
-    var start = Math.floor(Math.random() * (returns.length - blockSize + 1));
-    return returns.slice(start, start + blockSize);
+  /*
+    Monte Carlo engine (v2)
+    - Block bootstrap on DATE-ALIGNED returns: every asset uses the same historical block,
+      so assets that usually fall together still fall together (correlation is kept).
+    - Every day inside a block is compounded (the old engine averaged a block into one day,
+      which shrank volatility to roughly 45-58% of its real size).
+    - Historical drift is shrunk towards a conservative long-run assumption, because a few
+      years of history (e.g. NVDA +70% a year) is a very noisy estimate of the future.
+  */
+  var LONG_RUN_ANNUAL_DRIFT = { Stocks: 0.07, ETF: 0.07, Forex: 0, Crypto: 0.05, Commodities: 0.03 };
+  var HISTORY_DRIFT_WEIGHT = 0.25;
+
+  function shrunkDailyDrift(historicalDailyMean, asset) {
+    var market = typeof capitalAssetMarket === "function" ? capitalAssetMarket(asset) : "Stocks";
+    var prior = Math.log(1 + (LONG_RUN_ANNUAL_DRIFT[market] !== undefined ? LONG_RUN_ANNUAL_DRIFT[market] : 0.05)) / 252;
+    return HISTORY_DRIFT_WEIGHT * historicalDailyMean + (1 - HISTORY_DRIFT_WEIGHT) * prior;
   }
 
   function runMonteCarlo(investment, analysedAssets, horizonDays, simulationCount) {
@@ -3528,34 +3571,52 @@ function answerAIQuestion(question) {
     var drawdowns = [];
     var paths = [];
     var chartPathCount = Math.min(100, simulationCount);
-    var blockSize = 1;
-    var simulation;
+    var count = analysedAssets.length;
+    var weight = 1 / count;
 
+    var length = Math.min.apply(null, analysedAssets.map(function (item) {
+      return (item.returns || []).length;
+    }));
+    if (!isFinite(length) || length < 2) {
+      throw new Error("Not enough price history to simulate this portfolio.");
+    }
+
+    /* Align on the most recent observations, then recentre each asset on its shrunk drift. */
+    var series = analysedAssets.map(function (item) {
+      var r = item.returns.slice(item.returns.length - length);
+      var historicalMean = mean(r);
+      var drift = shrunkDailyDrift(historicalMean, item.asset);
+      return r.map(function (x) { return x - historicalMean + drift; });
+    });
+
+    var blockSize = 1;
     if (horizonDays > 5) blockSize = 3;
     if (horizonDays > 21) blockSize = 5;
+    blockSize = Math.min(blockSize, length);
 
+    var simulation;
     for (simulation = 0; simulation < simulationCount; simulation++) {
       var value = investment;
       var peak = investment;
       var maxDrawdown = 0;
       var path = [value];
-      var day;
+      var day = 0;
 
-      for (day = 0; day < horizonDays; day++) {
-        var portfolioReturn = 0;
-        var weight = 1 / analysedAssets.length;
-        var a;
-
-        for (a = 0; a < analysedAssets.length; a++) {
-          portfolioReturn += mean(randomBlock(analysedAssets[a].returns, blockSize)) * weight;
+      while (day < horizonDays) {
+        var start = Math.floor(Math.random() * (length - blockSize + 1));
+        var k;
+        for (k = 0; k < blockSize && day < horizonDays; k++, day++) {
+          var portfolioReturn = 0;
+          var a;
+          for (a = 0; a < count; a++) {
+            portfolioReturn += weight * (Math.exp(series[a][start + k]) - 1);
+          }
+          value *= 1 + portfolioReturn;
+          if (value > peak) peak = value;
+          var drawdown = (value - peak) / peak;
+          if (drawdown < maxDrawdown) maxDrawdown = drawdown;
+          if (simulation < chartPathCount) path.push(value);
         }
-
-        value *= Math.exp(portfolioReturn);
-        if (value > peak) peak = value;
-
-        var drawdown = (value - peak) / peak;
-        if (drawdown < maxDrawdown) maxDrawdown = drawdown;
-        if (simulation < chartPathCount) path.push(value);
       }
 
       terminalValues.push(value);
@@ -3563,8 +3624,8 @@ function answerAIQuestion(question) {
       if (simulation < chartPathCount) paths.push(path);
     }
 
-    var profitable = terminalValues.filter(function (value) {
-      return value > investment;
+    var profitable = terminalValues.filter(function (v) {
+      return v > investment;
     }).length;
 
     var median = percentile(terminalValues, 0.50);
@@ -5176,12 +5237,16 @@ function answerAIQuestion(question) {
     ];
     var score = 0;
 
+    var hasWord = function (word) {
+      return new RegExp("(^|[^a-z])" + word.replace(/[-]/g, "\\-") + "([^a-z]|$)").test(text);
+    };
+
     positiveWords.forEach(function (word) {
-      if (text.indexOf(word) !== -1) score += 1;
+      if (hasWord(word)) score += 1;
     });
 
     negativeWords.forEach(function (word) {
-      if (text.indexOf(word) !== -1) score -= 1;
+      if (hasWord(word)) score -= 1;
     });
 
     if (score > 0) return { label: "Positive tone", className: "positive" };
@@ -5205,6 +5270,26 @@ function answerAIQuestion(question) {
     };
   }
 
+  var MARKET_NEWS_TERMS = /\b(stock|stocks|share|shares|market|markets|index|indices|s&p|nasdaq|dow|jse|ftse|nikkei|earnings|revenue|profit|investor|investors|investing|fed|federal reserve|central bank|interest rate|rates|inflation|cpi|gdp|economy|economic|bond|bonds|yield|yields|dollar|euro|yen|rand|sterling|forex|currency|bitcoin|ethereum|crypto|solana|xrp|gold|silver|oil|brent|wti|commodit\w*|ipo|etf|fund|trading|traders|nvidia|apple|microsoft|tesla|amazon|alphabet|meta)\b/i;
+
+  function isMarketRelevant(article) {
+    return MARKET_NEWS_TERMS.test(article.title + " " + article.description);
+  }
+
+  function uniqueByTitle(articles) {
+    var seen = {};
+    return articles.filter(function (article) {
+      var key = String(article.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 80);
+      if (!key || seen[key]) return false;
+      seen[key] = true;
+      return true;
+    });
+  }
+
+  function safeUrl(value) {
+    return /^https?:\/\//i.test(String(value || "")) ? String(value) : "";
+  }
+
   function renderNews(data) {
     var grid = el("newsGrid");
     var status = el("newsStatus");
@@ -5214,9 +5299,10 @@ function answerAIQuestion(question) {
     var articles = data && Array.isArray(data.articles)
       ? data.articles.map(normalizeSnapshotArticle).filter(function (article) {
           var language = String(article.language || "").toLowerCase();
-          return !language || language === "english" || language === "en";
-        }).slice(0, 6)
+          return (!language || language === "english" || language === "en") && isMarketRelevant(article);
+        })
       : [];
+    articles = uniqueByTitle(articles).slice(0, 6);
 
     if (!articles.length) {
       grid.innerHTML =
@@ -5237,6 +5323,9 @@ function answerAIQuestion(question) {
       var featured = i === 0;
       var sentiment = scoreHeadlineSentiment(article.title);
       var imageHtml;
+
+      article.url = safeUrl(article.url);
+      article.socialimage = safeUrl(article.socialimage);
 
       if (article.socialimage) {
         imageHtml =
@@ -5260,9 +5349,9 @@ function answerAIQuestion(question) {
               escapeHTML(article.description ? article.description.slice(0, 180) : "English financial market coverage") +
             '</p>' +
             '<div class="news-entity-row">' +
-              '<span class="news-entity news-sentiment ' + sentiment.className + '">' +
-                escapeHTML(sentiment.label) +
-              '</span>' +
+              (sentiment.className !== "neutral"
+                ? '<span class="news-entity news-sentiment ' + sentiment.className + '">' + escapeHTML(sentiment.label) + '</span>'
+                : "") +
               '<span class="news-source-pill">Market News</span>' +
             '</div>' +
             (article.url
@@ -5530,15 +5619,15 @@ function answerAIQuestion(question) {
     return {
       symbols: [
         {
-          proName: "SP:SPX",
+          proName: "FOREXCOM:SPXUSD",
           title: "S&P 500"
         },
         {
-          proName: "NASDAQ:NDX",
+          proName: "FOREXCOM:NSXUSD",
           title: "Nasdaq 100"
         },
         {
-          proName: "DJ:DJI",
+          proName: "FOREXCOM:DJI",
           title: "Dow Jones"
         },
         {
@@ -5734,7 +5823,7 @@ function answerAIQuestion(question) {
   function premiumData(){
     var s=buildAIState();
     if(!s){return null;}
-    var a=s.analyses||[];
+    var a=s.available||[];
     var rows=a.map(function(x){
       var c=Number(x.signal.confidence)||50;
       var sc=x.signal.label==="Bullish"?50+c*.5:x.signal.label==="Bearish"?50-c*.5:50+(c-50)*.12;
@@ -5747,15 +5836,17 @@ function answerAIQuestion(question) {
     return {state:s,rows:rows,best:rows.length?rows[0].item:null,risk:vr.length?vr[0]:null,score:Math.round(score),confidence:Math.round(conf)};
   }
 
-  function premiumFactor(){
-    return {"1D":.04,"1W":.12,"1M":.34,"3M":1,"6M":1.45,"1Y":2.05}[premiumForecastHorizon]||1;
+  function premiumHorizonDays(){
+    return {"1D":1,"1W":5,"1M":21,"3M":63,"6M":126,"1Y":252}[premiumForecastHorizon]||63;
   }
 
   function premiumOutcome(){
     if(!portfolioResults){return null;}
     var inv=Number(el("investment")?el("investment").value:0), med=Number(portfolioResults.median);
     if(!isFinite(inv)||inv<=0||!isFinite(med)){return null;}
-    return ((med-inv)/inv)*premiumFactor();
+    var simDays=Number(portfolioResults.horizonDays)||252;
+    if(med<=0)return -1;
+    return Math.pow(med/inv,premiumHorizonDays()/simDays)-1;
   }
 
 
@@ -5899,7 +5990,7 @@ function answerAIQuestion(question) {
     if (available) available.textContent = d.capital > 0 ? capitalUSD(d.capital) : "$—";
     if (recommended) {
       recommended.textContent = d.minimum > 0
-        ? capitalUSD(d.minimum) + "–" + capitalUSD(d.comfortable)
+        ? capitalUSD(d.minimum) + " min · " + capitalUSD(d.comfortable) + " comfortable"
         : "$—";
     }
     if (count) count.textContent = String(d.count);
@@ -5933,7 +6024,7 @@ function answerAIQuestion(question) {
       if(b)b.textContent="Run an analysis and Portfolio AI will summarize the outlook, confidence and key risk here.";
       if(ba)ba.textContent="—"; if(ra)ra.textContent="—"; if(ex)ex.textContent="—"; return;
     }
-    if(o)o.textContent=d.state.verdict||"SELECTIVE";
+    if(o)o.textContent=(d.state.verdict||"SELECTIVE")+(/Bullish/.test(d.state.bias)?" · BULLISH":/Bearish/.test(d.state.bias)?" · BEARISH":"");
     if(c)c.textContent=d.confidence+"% confidence";
     if(sc)sc.textContent=String(d.score);
     if(ba)ba.textContent=d.best?d.best.asset.symbol:"—";
@@ -5941,10 +6032,19 @@ function answerAIQuestion(question) {
     if(ra)ra.textContent=d.risk?d.risk.asset.symbol:"—";
     var p=premiumOutcome();
     if(ex)ex.textContent=p===null?"—":(p>=0?"+":"")+(p*100).toFixed(1)+"%";
-    if(en)en.textContent=premiumForecastHorizon+" scenario · current simulation";
+    if(en)en.textContent=premiumForecastHorizon+" median · scaled from the "+(portfolioResults&&portfolioResults.horizonName?portfolioResults.horizonName:"current")+" simulation";
     if(b){
-      var text="The portfolio currently has a "+String(d.state.verdict||"selective").toLowerCase()+" posture.";
-      if(d.best)text+=" "+d.best.asset.symbol+" has the strongest current quantitative setup.";
+      var verdictWord=String(d.state.verdict||"selective").toLowerCase();
+      var text="The portfolio currently has "+(/^[aeiou]/.test(verdictWord)?"an ":"a ")+verdictWord+" posture ("+String(d.state.bias||"no clear bias").toLowerCase()+").";
+      var outcome=premiumOutcome();
+      if(outcome!==null&&((outcome>0&&d.state.averageDirection<=-16)||(outcome<0&&d.state.averageDirection>=16))){
+        text+=" Note: the forecast range uses long-run return assumptions, while the short-term signals point the other way. Treat the forecast as a range, not a direction call.";
+      }
+      if(d.best){
+        text+=d.best.signal.label==="Bearish"
+          ?" No selected asset has a bullish setup right now; "+d.best.asset.symbol+" is the least weak."
+          :" "+d.best.asset.symbol+" has the strongest current quantitative setup.";
+      }
       if(d.risk&&(!d.best||d.risk.asset.symbol!==d.best.asset.symbol))text+=" "+d.risk.asset.symbol+" contributes the most volatility.";
       b.textContent=text;
     }
@@ -5957,6 +6057,13 @@ function answerAIQuestion(question) {
     if(updated){
       var now=new Date();
       updated.textContent="UPDATED "+String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0");
+    }
+
+    if(typeof updateAIQuestionPlaceholder==="function")updateAIQuestionPlaceholder();
+    var aiBox=el("aiAnswer");
+    var aiP=aiBox?aiBox.querySelector("p"):null;
+    if(aiP&&/^Load market data first/.test(aiP.textContent)){
+      aiP.textContent="Analysis ready for "+d.state.available.map(function(x){return x.asset.symbol;}).join(", ")+". Ask me about direction, risk or which asset suits your capital.";
     }
 
     var ring=document.querySelector(".premium-score-ring");
@@ -6254,6 +6361,7 @@ function setAppView(viewName) {
   var direction = viewIndex(name) >= viewIndex(currentAnimatedView || name) ? 1 : -1;
 
   if (previous && previous !== next) {
+    try { window.scrollTo({ top: 0, behavior: "auto" }); } catch (e) { window.scrollTo(0, 0); }
     previous.hidden = false;
     previous.classList.remove("view-enter","view-enter-left","view-enter-right","view-exit-left","view-exit-right");
     previous.classList.add(direction > 0 ? "view-exit-left" : "view-exit-right");
@@ -6273,7 +6381,7 @@ function setAppView(viewName) {
         }
       });
       next.classList.remove("view-enter-left","view-enter-right");
-    }, 520);
+    }, 320);
   } else {
     views.forEach(function(v){
       var active = v === next;
@@ -6295,6 +6403,12 @@ function setAppView(viewName) {
 
   if (name === "trade") {
     window.setTimeout(updateTradeDuckSummary, 120);
+  }
+
+  /* keep the sliding nav highlight in sync when the app switches view by itself (e.g. after an analysis) */
+  if (typeof window.refreshIOSNavLens === "function") {
+    window.setTimeout(window.refreshIOSNavLens, 40);
+    window.setTimeout(window.refreshIOSNavLens, 360);
   }
 }
 
@@ -7080,6 +7194,47 @@ function attachAppNavigation() {
   } else {
     initializeApp();
   }
+/* moved inside the app scope: it needs selectedAssets */
+function updateAIQuestionPlaceholder() {
+  var input = document.getElementById("aiQuestion");
+  if (!input) return;
+
+  var count = selectedAssets && selectedAssets.length ? selectedAssets.length : 0;
+  var capital = capitalNumber("investment", 0);
+
+  if (!count) {
+    input.placeholder = "Select assets, then ask Portfolio AI…";
+    return;
+  }
+
+  if (capital > 0) {
+    input.placeholder = "Ask about your " + plainMoney(capital) + " portfolio…";
+    return;
+  }
+
+  input.placeholder = "Ask Portfolio AI about these " + count + " assets…";
+}
+
+window.addEventListener("load", function(){
+  setTimeout(updateAIQuestionPlaceholder, 350);
+});
+
+document.addEventListener("change", function(){
+  setTimeout(updateAIQuestionPlaceholder, 60);
+});
+
+document.addEventListener("click", function(event){
+  if (
+    event.target.closest("[data-asset]") ||
+    event.target.closest("[data-popular-symbol]") ||
+    event.target.closest(".popular-asset") ||
+    event.target.closest(".asset-option") ||
+    event.target.closest(".asset-chip")
+  ) {
+    setTimeout(updateAIQuestionPlaceholder, 100);
+  }
+});
+
 })();
 
 
@@ -7131,42 +7286,3 @@ window.addEventListener("resize", function() {
 });
 
 window.setTimeout(ensureActiveNavVisible, 300);
-
-
-function updateAIQuestionPlaceholder() {
-  var input = document.getElementById("aiQuestion");
-  if (!input) return;
-
-  var count = selectedAssets && selectedAssets.length ? selectedAssets.length : 0;
-  var capital = capitalNumber("investment", 0);
-
-  if (!count) {
-    input.placeholder = "Select assets, then ask Portfolio AI…";
-    return;
-  }
-
-  if (capital > 0) {
-    input.placeholder = "Ask about your " + plainMoney(capital) + " portfolio…";
-    return;
-  }
-
-  input.placeholder = "Ask Portfolio AI about these " + count + " assets…";
-}
-
-window.addEventListener("load", function(){
-  setTimeout(updateAIQuestionPlaceholder, 350);
-});
-
-document.addEventListener("change", function(){
-  setTimeout(updateAIQuestionPlaceholder, 60);
-});
-
-document.addEventListener("click", function(event){
-  if (
-    event.target.closest("[data-asset]") ||
-    event.target.closest(".asset-option") ||
-    event.target.closest(".asset-chip")
-  ) {
-    setTimeout(updateAIQuestionPlaceholder, 100);
-  }
-});
